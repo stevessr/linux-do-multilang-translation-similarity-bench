@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 import time
 import urllib.error
@@ -42,17 +43,36 @@ DETAIL_FIELDNAMES = [
     "source_embedding_elapsed_seconds",
     "source_embedding_prompt_tokens",
     "source_embedding_total_tokens",
+    "source_embedding_prompt_eval_count",
+    "source_embedding_eval_count",
+    "source_embedding_tokens_per_second_raw",
+    "source_embedding_prompt_tokens_per_second_raw",
+    "source_embedding_eval_tokens_per_second_raw",
+    "source_embedding_total_tokens_per_second_raw",
     "source_embedding_tokens_per_second",
     "translation_elapsed_seconds",
     "translation_prompt_tokens",
     "translation_completion_tokens",
     "translation_total_tokens",
+    "translation_prompt_eval_count",
+    "translation_eval_count",
+    "translation_tokens_per_second_raw",
+    "translation_prompt_tokens_per_second_raw",
+    "translation_eval_tokens_per_second_raw",
+    "translation_total_tokens_per_second_raw",
     "translation_characters_per_second",
+    "translation_prompt_tokens_per_second",
     "translation_completion_tokens_per_second",
     "translation_total_tokens_per_second",
     "translated_embedding_elapsed_seconds",
     "translated_embedding_prompt_tokens",
     "translated_embedding_total_tokens",
+    "translated_embedding_prompt_eval_count",
+    "translated_embedding_eval_count",
+    "translated_embedding_tokens_per_second_raw",
+    "translated_embedding_prompt_tokens_per_second_raw",
+    "translated_embedding_eval_tokens_per_second_raw",
+    "translated_embedding_total_tokens_per_second_raw",
     "translated_embedding_tokens_per_second",
     "pair_elapsed_seconds",
     "error",
@@ -78,6 +98,91 @@ def post_json(url: str, payload: dict[str, Any], timeout: int) -> tuple[dict[str
         raise RuntimeError(f"无法连接到 LM Studio: {exc}") from exc
 
 
+def normalize_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        match = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", value.strip())
+        if match:
+            return float(match.group(0))
+    return None
+
+
+def normalize_int(value: Any) -> int | None:
+    number = normalize_float(value)
+    if number is None:
+        return None
+    return int(number)
+
+
+def normalize_duration_seconds(value: Any) -> float | None:
+    number = normalize_float(value)
+    if number is None:
+        return None
+    if float(number).is_integer():
+        if number >= 100_000_000:
+            return number / 1_000_000_000
+        if number >= 100_000:
+            return number / 1_000_000
+        if number >= 1_000:
+            return number / 1_000
+    return number
+
+
+def normalize_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", key.lower())
+
+
+def iter_nested_nodes(node: Any):
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from iter_nested_nodes(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from iter_nested_nodes(item)
+
+
+def find_first_numeric_value(
+    data: dict[str, Any],
+    candidate_keys: list[str],
+    *,
+    duration: bool = False,
+) -> float | None:
+    normalized_candidates = {normalize_key(key) for key in candidate_keys}
+    for node in iter_nested_nodes(data):
+        if not isinstance(node, dict):
+            continue
+        for key, value in node.items():
+            if normalize_key(str(key)) in normalized_candidates:
+                if duration:
+                    return normalize_duration_seconds(value)
+                return normalize_float(value)
+    return None
+
+
+def first_non_none(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def sum_known_ints(*values: int | None) -> int | None:
+    known_values = [value for value in values if value is not None]
+    if not known_values:
+        return None
+    return sum(known_values)
+
+
+def safe_divide(numerator: int | float | None, denominator: int | float | None) -> float | None:
+    if numerator is None or denominator is None or denominator <= 0:
+        return None
+    return float(numerator) / float(denominator)
+
+
 def extract_usage(data: dict[str, Any]) -> dict[str, int | None]:
     usage = data.get("usage")
     if not isinstance(usage, dict):
@@ -94,20 +199,79 @@ def extract_usage(data: dict[str, Any]) -> dict[str, int | None]:
     }
 
 
-def normalize_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    return None
+def extract_lmstudio_stats(data: dict[str, Any]) -> dict[str, int | float | None]:
+    prompt_eval_count = normalize_int(find_first_numeric_value(data, ["prompt_eval_count"]))
+    eval_count = normalize_int(find_first_numeric_value(data, ["eval_count"]))
+    prompt_eval_duration_seconds = find_first_numeric_value(
+        data,
+        ["prompt_eval_duration"],
+        duration=True,
+    )
+    eval_duration_seconds = find_first_numeric_value(
+        data,
+        ["eval_duration"],
+        duration=True,
+    )
+    total_duration_seconds = find_first_numeric_value(
+        data,
+        ["total_duration"],
+        duration=True,
+    )
+    tokens_per_second_raw = find_first_numeric_value(
+        data,
+        ["tokens_per_second", "tokens/s", "token_per_second"],
+    )
+    prompt_tokens_per_second_raw = find_first_numeric_value(
+        data,
+        [
+            "prompt_tokens_per_second",
+            "prompt_tokens_per_sec",
+            "prompt_eval_tokens_per_second",
+            "prompt_eval_rate",
+        ],
+    )
+    eval_tokens_per_second_raw = find_first_numeric_value(
+        data,
+        [
+            "eval_tokens_per_second",
+            "completion_tokens_per_second",
+            "completion_tokens_per_sec",
+            "generated_tokens_per_second",
+        ],
+    )
+    total_tokens_per_second_raw = find_first_numeric_value(
+        data,
+        ["total_tokens_per_second", "overall_tokens_per_second"],
+    )
+    total_eval_tokens = sum_known_ints(prompt_eval_count, eval_count)
 
+    prompt_tokens_per_second = first_non_none(
+        prompt_tokens_per_second_raw,
+        tokens_per_second_raw if eval_count is None else None,
+        safe_divide(prompt_eval_count, prompt_eval_duration_seconds),
+    )
+    eval_tokens_per_second = first_non_none(
+        eval_tokens_per_second_raw,
+        tokens_per_second_raw,
+        safe_divide(eval_count, eval_duration_seconds),
+    )
+    total_tokens_per_second = first_non_none(
+        total_tokens_per_second_raw,
+        tokens_per_second_raw,
+        safe_divide(total_eval_tokens, total_duration_seconds),
+    )
 
-def safe_divide(numerator: int | float | None, denominator: int | float | None) -> float | None:
-    if numerator is None or denominator is None or denominator <= 0:
-        return None
-    return float(numerator) / float(denominator)
+    return {
+        "prompt_eval_count": prompt_eval_count,
+        "eval_count": eval_count,
+        "tokens_per_second_raw": tokens_per_second_raw,
+        "prompt_tokens_per_second_raw": prompt_tokens_per_second_raw,
+        "eval_tokens_per_second_raw": eval_tokens_per_second_raw,
+        "total_tokens_per_second_raw": total_tokens_per_second_raw,
+        "prompt_tokens_per_second": prompt_tokens_per_second,
+        "eval_tokens_per_second": eval_tokens_per_second,
+        "total_tokens_per_second": total_tokens_per_second,
+    }
 
 
 def current_timestamp() -> str:
@@ -120,6 +284,79 @@ def csv_value(value: Any) -> Any:
     if isinstance(value, float):
         return f"{value:.6f}"
     return value
+
+
+def format_metric(value: Any, precision: int = 2, width: int = 0) -> str:
+    if value is None:
+        text = "-"
+    elif isinstance(value, bool):
+        text = "-"
+    elif isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, float):
+        text = f"{value:.{precision}f}"
+    else:
+        text = str(value)
+    if width > 0:
+        return f"{text:>{width}}"
+    return text
+
+
+def truncate_text(text: str, limit: int = 80) -> str:
+    safe_text = text.replace("\n", "\\n")
+    if len(safe_text) <= limit:
+        return safe_text
+    return safe_text[: limit - 1] + "…"
+
+
+def print_success_line(
+    line_number: int,
+    target_language: str,
+    similarity: float | None,
+    translation_total_tokens: int | None,
+    translation_total_tokens_per_second: float | None,
+    pair_elapsed_seconds: float,
+    translated_text: str,
+) -> None:
+    print(
+        " | ".join(
+            [
+                "OK  ",
+                f"line={line_number:03d}",
+                f"lang={target_language:<5}",
+                f"sim={format_metric(similarity, 6, 10)}",
+                f"tokens={format_metric(translation_total_tokens, 0, 6)}",
+                f"tok/s={format_metric(translation_total_tokens_per_second, 2, 8)}",
+                f"elapsed={format_metric(pair_elapsed_seconds, 3, 7)}s",
+            ]
+        )
+        + f" | text={truncate_text(translated_text)}"
+    )
+
+
+def print_failure_line(
+    line_number: int,
+    target_language: str,
+    stage: str,
+    error_message: str,
+    translation_total_tokens: int | None,
+    translation_total_tokens_per_second: float | None,
+    pair_elapsed_seconds: float,
+) -> None:
+    print(
+        " | ".join(
+            [
+                "FAIL",
+                f"line={line_number:03d}",
+                f"lang={target_language:<5}",
+                f"stage={stage:<19}",
+                f"tokens={format_metric(translation_total_tokens, 0, 6)}",
+                f"tok/s={format_metric(translation_total_tokens_per_second, 2, 8)}",
+                f"elapsed={format_metric(pair_elapsed_seconds, 3, 7)}s",
+            ]
+        )
+        + f" | error={truncate_text(error_message, 140)}"
+    )
 
 
 def write_detail_record(detail_writer: csv.DictWriter, detail_file: Any, record: dict[str, Any]) -> None:
@@ -146,11 +383,13 @@ def translate_text(
                 "content": (
                     "You are a translation engine. Translate the user text into the target language only. "
                     "Do not explain. Do not add notes. Preserve product names, technical terms, codes, and URLs when appropriate."
+                    "enable_thinking=false"
                 ),
             },
             {
                 "role": "user",
                 "content": (
+                    f"</think>\n"
                     f"Target language: {language_name} ({target_language})\n"
                     "Return translation only.\n"
                     f"Text:\n{text}"
@@ -168,6 +407,7 @@ def translate_text(
         "text": translated_text,
         "elapsed_seconds": elapsed_seconds,
         "usage": extract_usage(data),
+        "stats": extract_lmstudio_stats(data),
     }
 
 
@@ -186,6 +426,7 @@ def embed_text(text: str, base_url: str, model: str, timeout: int) -> dict[str, 
         "embedding": embedding,
         "elapsed_seconds": elapsed_seconds,
         "usage": extract_usage(data),
+        "stats": extract_lmstudio_stats(data),
     }
 
 
@@ -315,7 +556,15 @@ def main() -> int:
                 )
             except Exception as exc:
                 error_message = str(exc)
-                print(f"第 {line_number} 行原文 embedding 失败：{error_message}", file=sys.stderr)
+                print_failure_line(
+                    line_number=line_number,
+                    target_language="*",
+                    stage="source_embedding",
+                    error_message=error_message,
+                    translation_total_tokens=None,
+                    translation_total_tokens_per_second=None,
+                    pair_elapsed_seconds=0.0,
+                )
                 for target_language in languages:
                     write_detail_record(
                         detail_writer,
@@ -335,9 +584,24 @@ def main() -> int:
                 continue
 
             source_usage = source_embedding_info["usage"]
-            source_embedding_tokens_per_second = safe_divide(
+            source_stats = source_embedding_info["stats"]
+            source_prompt_tokens = first_non_none(
+                source_usage.get("prompt_tokens"),
+                source_stats.get("prompt_eval_count"),
+            )
+            source_total_tokens = first_non_none(
                 source_usage.get("total_tokens"),
-                source_embedding_info["elapsed_seconds"],
+                source_prompt_tokens,
+                sum_known_ints(
+                    source_stats.get("prompt_eval_count"),
+                    source_stats.get("eval_count"),
+                ),
+            )
+            source_embedding_tokens_per_second = first_non_none(
+                source_stats.get("total_tokens_per_second"),
+                source_stats.get("prompt_tokens_per_second"),
+                source_stats.get("eval_tokens_per_second"),
+                safe_divide(source_total_tokens, source_embedding_info["elapsed_seconds"]),
             )
 
             for target_language in languages:
@@ -383,19 +647,14 @@ def main() -> int:
                         "cosine_similarity": similarity,
                     }
                     results.append(record)
-                    print(
-                        f"[OK] line={line_number} lang={target_language} sim={similarity:.6f} | {translated_text}"
-                    )
                 except Exception as exc:
                     status = f"{stage}_failed"
                     error_message = str(exc)
-                    print(
-                        f"[FAILED] line={line_number} lang={target_language} stage={stage} error={error_message}",
-                        file=sys.stderr,
-                    )
 
                 translation_usage = translation_info["usage"] if translation_info else {}
+                translation_stats = translation_info["stats"] if translation_info else {}
                 translated_embedding_usage = translated_embedding_info["usage"] if translated_embedding_info else {}
+                translated_embedding_stats = translated_embedding_info["stats"] if translated_embedding_info else {}
                 translation_elapsed_seconds = (
                     translation_info["elapsed_seconds"] if translation_info else None
                 )
@@ -403,6 +662,53 @@ def main() -> int:
                     translated_embedding_info["elapsed_seconds"] if translated_embedding_info else None
                 )
                 pair_elapsed_seconds = time.perf_counter() - pair_started_at
+
+                translation_prompt_tokens = first_non_none(
+                    translation_usage.get("prompt_tokens"),
+                    translation_stats.get("prompt_eval_count"),
+                )
+                translation_completion_tokens = first_non_none(
+                    translation_usage.get("completion_tokens"),
+                    translation_stats.get("eval_count"),
+                )
+                translation_total_tokens = first_non_none(
+                    translation_usage.get("total_tokens"),
+                    sum_known_ints(translation_prompt_tokens, translation_completion_tokens),
+                )
+                translation_prompt_tokens_per_second = first_non_none(
+                    translation_stats.get("prompt_tokens_per_second"),
+                    safe_divide(translation_prompt_tokens, translation_elapsed_seconds),
+                )
+                translation_completion_tokens_per_second = first_non_none(
+                    translation_stats.get("eval_tokens_per_second"),
+                    safe_divide(translation_completion_tokens, translation_elapsed_seconds),
+                )
+                translation_total_tokens_per_second = first_non_none(
+                    translation_stats.get("total_tokens_per_second"),
+                    safe_divide(translation_total_tokens, translation_elapsed_seconds),
+                )
+
+                translated_embedding_prompt_tokens = first_non_none(
+                    translated_embedding_usage.get("prompt_tokens"),
+                    translated_embedding_stats.get("prompt_eval_count"),
+                )
+                translated_embedding_total_tokens = first_non_none(
+                    translated_embedding_usage.get("total_tokens"),
+                    translated_embedding_prompt_tokens,
+                    sum_known_ints(
+                        translated_embedding_stats.get("prompt_eval_count"),
+                        translated_embedding_stats.get("eval_count"),
+                    ),
+                )
+                translated_embedding_tokens_per_second = first_non_none(
+                    translated_embedding_stats.get("total_tokens_per_second"),
+                    translated_embedding_stats.get("prompt_tokens_per_second"),
+                    translated_embedding_stats.get("eval_tokens_per_second"),
+                    safe_divide(
+                        translated_embedding_total_tokens,
+                        translated_embedding_elapsed_seconds,
+                    ),
+                )
 
                 detail_record = {
                     "recorded_at": current_timestamp(),
@@ -417,36 +723,67 @@ def main() -> int:
                     "source_text_length": len(source_text),
                     "translated_text_length": len(translated_text) if translated_text else None,
                     "source_embedding_elapsed_seconds": source_embedding_info["elapsed_seconds"],
-                    "source_embedding_prompt_tokens": source_usage.get("prompt_tokens"),
-                    "source_embedding_total_tokens": source_usage.get("total_tokens"),
+                    "source_embedding_prompt_tokens": source_prompt_tokens,
+                    "source_embedding_total_tokens": source_total_tokens,
+                    "source_embedding_prompt_eval_count": source_stats.get("prompt_eval_count"),
+                    "source_embedding_eval_count": source_stats.get("eval_count"),
+                    "source_embedding_tokens_per_second_raw": source_stats.get("tokens_per_second_raw"),
+                    "source_embedding_prompt_tokens_per_second_raw": source_stats.get("prompt_tokens_per_second_raw"),
+                    "source_embedding_eval_tokens_per_second_raw": source_stats.get("eval_tokens_per_second_raw"),
+                    "source_embedding_total_tokens_per_second_raw": source_stats.get("total_tokens_per_second_raw"),
                     "source_embedding_tokens_per_second": source_embedding_tokens_per_second,
                     "translation_elapsed_seconds": translation_elapsed_seconds,
-                    "translation_prompt_tokens": translation_usage.get("prompt_tokens"),
-                    "translation_completion_tokens": translation_usage.get("completion_tokens"),
-                    "translation_total_tokens": translation_usage.get("total_tokens"),
+                    "translation_prompt_tokens": translation_prompt_tokens,
+                    "translation_completion_tokens": translation_completion_tokens,
+                    "translation_total_tokens": translation_total_tokens,
+                    "translation_prompt_eval_count": translation_stats.get("prompt_eval_count"),
+                    "translation_eval_count": translation_stats.get("eval_count"),
+                    "translation_tokens_per_second_raw": translation_stats.get("tokens_per_second_raw"),
+                    "translation_prompt_tokens_per_second_raw": translation_stats.get("prompt_tokens_per_second_raw"),
+                    "translation_eval_tokens_per_second_raw": translation_stats.get("eval_tokens_per_second_raw"),
+                    "translation_total_tokens_per_second_raw": translation_stats.get("total_tokens_per_second_raw"),
                     "translation_characters_per_second": safe_divide(
                         len(translated_text) if translated_text else None,
                         translation_elapsed_seconds,
                     ),
-                    "translation_completion_tokens_per_second": safe_divide(
-                        translation_usage.get("completion_tokens"),
-                        translation_elapsed_seconds,
-                    ),
-                    "translation_total_tokens_per_second": safe_divide(
-                        translation_usage.get("total_tokens"),
-                        translation_elapsed_seconds,
-                    ),
+                    "translation_prompt_tokens_per_second": translation_prompt_tokens_per_second,
+                    "translation_completion_tokens_per_second": translation_completion_tokens_per_second,
+                    "translation_total_tokens_per_second": translation_total_tokens_per_second,
                     "translated_embedding_elapsed_seconds": translated_embedding_elapsed_seconds,
-                    "translated_embedding_prompt_tokens": translated_embedding_usage.get("prompt_tokens"),
-                    "translated_embedding_total_tokens": translated_embedding_usage.get("total_tokens"),
-                    "translated_embedding_tokens_per_second": safe_divide(
-                        translated_embedding_usage.get("total_tokens"),
-                        translated_embedding_elapsed_seconds,
-                    ),
+                    "translated_embedding_prompt_tokens": translated_embedding_prompt_tokens,
+                    "translated_embedding_total_tokens": translated_embedding_total_tokens,
+                    "translated_embedding_prompt_eval_count": translated_embedding_stats.get("prompt_eval_count"),
+                    "translated_embedding_eval_count": translated_embedding_stats.get("eval_count"),
+                    "translated_embedding_tokens_per_second_raw": translated_embedding_stats.get("tokens_per_second_raw"),
+                    "translated_embedding_prompt_tokens_per_second_raw": translated_embedding_stats.get("prompt_tokens_per_second_raw"),
+                    "translated_embedding_eval_tokens_per_second_raw": translated_embedding_stats.get("eval_tokens_per_second_raw"),
+                    "translated_embedding_total_tokens_per_second_raw": translated_embedding_stats.get("total_tokens_per_second_raw"),
+                    "translated_embedding_tokens_per_second": translated_embedding_tokens_per_second,
                     "pair_elapsed_seconds": pair_elapsed_seconds,
                     "error": error_message,
                 }
                 write_detail_record(detail_writer, detail_file, detail_record)
+
+                if status == "success":
+                    print_success_line(
+                        line_number=line_number,
+                        target_language=target_language,
+                        similarity=similarity,
+                        translation_total_tokens=translation_total_tokens,
+                        translation_total_tokens_per_second=translation_total_tokens_per_second,
+                        pair_elapsed_seconds=pair_elapsed_seconds,
+                        translated_text=translated_text,
+                    )
+                else:
+                    print_failure_line(
+                        line_number=line_number,
+                        target_language=target_language,
+                        stage=stage,
+                        error_message=error_message,
+                        translation_total_tokens=translation_total_tokens,
+                        translation_total_tokens_per_second=translation_total_tokens_per_second,
+                        pair_elapsed_seconds=pair_elapsed_seconds,
+                    )
 
                 if args.sleep > 0:
                     time.sleep(args.sleep)
