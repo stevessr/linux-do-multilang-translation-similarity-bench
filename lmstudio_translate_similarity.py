@@ -11,72 +11,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-
-DEFAULT_BASE_URL = "http://localhost:1234/v1"
-DEFAULT_LANGUAGES = ["fr", "en", "ru"]
-DEFAULT_DETAIL_OUTPUT = "detail.csv"
-LANGUAGE_NAMES = {
-    "fr": "French",
-    "en": "English",
-    "ru": "Russian",
-    "de": "German",
-    "es": "Spanish",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "it": "Italian",
-    "pt": "Portuguese",
-    "ar": "Arabic",
-    "zh": "Chinese",
-}
-DETAIL_FIELDNAMES = [
-    "recorded_at",
-    "line_number",
-    "target_language",
-    "status",
-    "source_text",
-    "translated_text",
-    "cosine_similarity",
-    "translation_model",
-    "embedding_model",
-    "source_text_length",
-    "translated_text_length",
-    "source_embedding_elapsed_seconds",
-    "source_embedding_prompt_tokens",
-    "source_embedding_total_tokens",
-    "source_embedding_prompt_eval_count",
-    "source_embedding_eval_count",
-    "source_embedding_tokens_per_second_raw",
-    "source_embedding_prompt_tokens_per_second_raw",
-    "source_embedding_eval_tokens_per_second_raw",
-    "source_embedding_total_tokens_per_second_raw",
-    "source_embedding_tokens_per_second",
-    "translation_elapsed_seconds",
-    "translation_prompt_tokens",
-    "translation_completion_tokens",
-    "translation_total_tokens",
-    "translation_prompt_eval_count",
-    "translation_eval_count",
-    "translation_tokens_per_second_raw",
-    "translation_prompt_tokens_per_second_raw",
-    "translation_eval_tokens_per_second_raw",
-    "translation_total_tokens_per_second_raw",
-    "translation_characters_per_second",
-    "translation_prompt_tokens_per_second",
-    "translation_completion_tokens_per_second",
-    "translation_total_tokens_per_second",
-    "translated_embedding_elapsed_seconds",
-    "translated_embedding_prompt_tokens",
-    "translated_embedding_total_tokens",
-    "translated_embedding_prompt_eval_count",
-    "translated_embedding_eval_count",
-    "translated_embedding_tokens_per_second_raw",
-    "translated_embedding_prompt_tokens_per_second_raw",
-    "translated_embedding_eval_tokens_per_second_raw",
-    "translated_embedding_total_tokens_per_second_raw",
-    "translated_embedding_tokens_per_second",
-    "pair_elapsed_seconds",
-    "error",
-]
+from lmstudio_translate_constants import (
+    DEFAULT_BASE_URL,
+    DEFAULT_DETAIL_OUTPUT,
+    DEFAULT_LANGUAGES,
+    DEFAULT_SUMMARY_OUTPUT,
+    DETAIL_FIELDNAMES,
+    LANGUAGE_NAMES,
+    OVERALL_TARGET_LANGUAGE,
+    SUMMARY_FIELDNAMES,
+)
 
 
 def post_json(url: str, payload: dict[str, Any], timeout: int) -> tuple[dict[str, Any], float]:
@@ -181,6 +125,12 @@ def safe_divide(numerator: int | float | None, denominator: int | float | None) 
     if numerator is None or denominator is None or denominator <= 0:
         return None
     return float(numerator) / float(denominator)
+
+
+def safe_average(total: float, count: int) -> float | None:
+    if count <= 0:
+        return None
+    return total / count
 
 
 def extract_usage(data: dict[str, Any]) -> dict[str, int | None]:
@@ -359,10 +309,130 @@ def print_failure_line(
     )
 
 
+def print_summary_report(summary_rows: list[dict[str, Any]]) -> None:
+    print("\n汇总报表")
+    print(
+        " | ".join(
+            [
+                f"{'lang':<5}",
+                f"{'total':>5}",
+                f"{'ok':>5}",
+                f"{'fail':>5}",
+                f"{'fail%':>8}",
+                f"{'avg_sim':>10}",
+                f"{'avg_tok/s':>10}",
+                f"{'avg_elapsed':>11}",
+            ]
+        )
+    )
+    print("-" * 83)
+    for row in summary_rows:
+        print(
+            " | ".join(
+                [
+                    f"{row['target_language']:<5}",
+                    f"{format_metric(row['total'], 0, 5)}",
+                    f"{format_metric(row['success'], 0, 5)}",
+                    f"{format_metric(row['failed'], 0, 5)}",
+                    f"{format_metric(row['failure_rate'], 2, 8)}",
+                    f"{format_metric(row['avg_similarity'], 6, 10)}",
+                    f"{format_metric(row['avg_translation_total_tokens_per_second'], 2, 10)}",
+                    f"{format_metric(row['avg_pair_elapsed_seconds'], 3, 11)}",
+                ]
+            )
+        )
+
+
 def write_detail_record(detail_writer: csv.DictWriter, detail_file: Any, record: dict[str, Any]) -> None:
     row = {field: csv_value(record.get(field)) for field in DETAIL_FIELDNAMES}
     detail_writer.writerow(row)
     detail_file.flush()
+
+
+def write_summary_csv(summary_output_path: Path, summary_rows: list[dict[str, Any]]) -> None:
+    with summary_output_path.open("w", encoding="utf-8", newline="") as summary_file:
+        writer = csv.DictWriter(summary_file, fieldnames=SUMMARY_FIELDNAMES)
+        writer.writeheader()
+        for row in summary_rows:
+            writer.writerow({field: csv_value(row.get(field)) for field in SUMMARY_FIELDNAMES})
+
+
+def initialize_summary(languages: list[str]) -> dict[str, dict[str, Any]]:
+    summary: dict[str, dict[str, Any]] = {}
+    for target_language in [*languages, OVERALL_TARGET_LANGUAGE]:
+        summary[target_language] = {
+            "target_language": target_language,
+            "total": 0,
+            "success": 0,
+            "failed": 0,
+            "similarity_sum": 0.0,
+            "similarity_count": 0,
+            "translation_tps_sum": 0.0,
+            "translation_tps_count": 0,
+            "pair_elapsed_sum": 0.0,
+            "pair_elapsed_count": 0,
+        }
+    return summary
+
+
+def update_summary(
+    summary: dict[str, dict[str, Any]],
+    target_language: str,
+    *,
+    success: bool,
+    similarity: float | None,
+    translation_total_tokens_per_second: float | None,
+    pair_elapsed_seconds: float | None,
+) -> None:
+    for key in (target_language, OVERALL_TARGET_LANGUAGE):
+        bucket = summary[key]
+        bucket["total"] += 1
+        if success:
+            bucket["success"] += 1
+        else:
+            bucket["failed"] += 1
+
+        if similarity is not None:
+            bucket["similarity_sum"] += similarity
+            bucket["similarity_count"] += 1
+
+        if translation_total_tokens_per_second is not None:
+            bucket["translation_tps_sum"] += translation_total_tokens_per_second
+            bucket["translation_tps_count"] += 1
+
+        if pair_elapsed_seconds is not None:
+            bucket["pair_elapsed_sum"] += pair_elapsed_seconds
+            bucket["pair_elapsed_count"] += 1
+
+
+def build_summary_rows(
+    summary: dict[str, dict[str, Any]],
+    languages: list[str],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for target_language in [*languages, OVERALL_TARGET_LANGUAGE]:
+        bucket = summary[target_language]
+        total = bucket["total"]
+        failed = bucket["failed"]
+        rows.append(
+            {
+                "target_language": target_language,
+                "total": total,
+                "success": bucket["success"],
+                "failed": failed,
+                "failure_rate": safe_divide(failed * 100, total),
+                "avg_similarity": safe_average(bucket["similarity_sum"], bucket["similarity_count"]),
+                "avg_translation_total_tokens_per_second": safe_average(
+                    bucket["translation_tps_sum"],
+                    bucket["translation_tps_count"],
+                ),
+                "avg_pair_elapsed_seconds": safe_average(
+                    bucket["pair_elapsed_sum"],
+                    bucket["pair_elapsed_count"],
+                ),
+            }
+        )
+    return rows
 
 
 def translate_text(
@@ -473,6 +543,11 @@ def parse_args() -> argparse.Namespace:
         help="实时细节 CSV 路径，默认 detail.csv",
     )
     parser.add_argument(
+        "--summary-output",
+        default=DEFAULT_SUMMARY_OUTPUT,
+        help="汇总报表 CSV 路径，默认 summary.csv",
+    )
+    parser.add_argument(
         "--base-url",
         default=DEFAULT_BASE_URL,
         help="LM Studio OpenAI 兼容 API 基础地址，默认 http://localhost:1234/v1",
@@ -519,6 +594,7 @@ def main() -> int:
     output_path = Path(args.output)
     json_output_path = Path(args.json_output)
     detail_output_path = Path(args.detail_output)
+    summary_output_path = Path(args.summary_output)
 
     if not input_path.exists():
         print(f"输入文件不存在：{input_path}", file=sys.stderr)
@@ -536,10 +612,12 @@ def main() -> int:
 
     base_url = args.base_url.rstrip("/")
     results: list[dict[str, Any]] = []
+    summary = initialize_summary(languages)
 
     print(f"读取到 {len(lines)} 行文本，目标语言：{', '.join(languages)}")
     print("提示：跨语言相似度请优先使用多语言 embedding 模型，否则结果参考意义有限。")
     print(f"细节将实时写入：{detail_output_path}")
+    print(f"汇总报表将写入：{summary_output_path}")
 
     with detail_output_path.open("w", encoding="utf-8", newline="") as detail_file:
         detail_writer = csv.DictWriter(detail_file, fieldnames=DETAIL_FIELDNAMES)
@@ -566,6 +644,14 @@ def main() -> int:
                     pair_elapsed_seconds=0.0,
                 )
                 for target_language in languages:
+                    update_summary(
+                        summary,
+                        target_language,
+                        success=False,
+                        similarity=None,
+                        translation_total_tokens_per_second=None,
+                        pair_elapsed_seconds=None,
+                    )
                     write_detail_record(
                         detail_writer,
                         detail_file,
@@ -710,6 +796,15 @@ def main() -> int:
                     ),
                 )
 
+                update_summary(
+                    summary,
+                    target_language,
+                    success=status == "success",
+                    similarity=similarity,
+                    translation_total_tokens_per_second=translation_total_tokens_per_second,
+                    pair_elapsed_seconds=pair_elapsed_seconds,
+                )
+
                 detail_record = {
                     "recorded_at": current_timestamp(),
                     "line_number": line_number,
@@ -788,8 +883,13 @@ def main() -> int:
                 if args.sleep > 0:
                     time.sleep(args.sleep)
 
+    summary_rows = build_summary_rows(summary, languages)
+    write_summary_csv(summary_output_path, summary_rows)
+    print_summary_report(summary_rows)
+
     if not results:
         print("没有成功生成任何结果", file=sys.stderr)
+        print(f"已写出 summary CSV: {summary_output_path}")
         return 1
 
     with output_path.open("w", encoding="utf-8", newline="") as csv_file:
@@ -813,6 +913,7 @@ def main() -> int:
     print(f"\n已写出 CSV: {output_path}")
     print(f"已写出 JSONL: {json_output_path}")
     print(f"已实时写出 detail CSV: {detail_output_path}")
+    print(f"已写出 summary CSV: {summary_output_path}")
     print(f"成功记录数：{len(results)}")
     return 0
 
